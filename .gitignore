@@ -1,0 +1,12 @@
+# Operating System temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Ignore unrelated PDF files in PDF Files/ folder
+PDF Files/ATT00001.pdf
+PDF Files/ATT00002.pdf
+PDF Files/ATT00003.pdf
+
+# Ignore temporary manual backups
+Other Versions/
