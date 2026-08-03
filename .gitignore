@@ -10,3 +10,6 @@ PDF Files/ATT00003.pdf
 
 # Ignore temporary manual backups
 Other Versions/
+
+# Ignore notebook reference code
+ball_on_incline_control.ipynb

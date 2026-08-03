@@ -293,8 +293,8 @@ const state = {
   wn: 4, zeta: 0.7, p1: 8,
   geom: 'solid',
   running: true, speed: 1,
-  x: 0.15, v: 0, integralE: 0, prevE: 0.35, t: 0,
-  xd: 0.5,
+  x: 0.15, v: 0, integralE: 0, t: 0,
+  xd: 0.5, xdRamped: 0.5,
   thetaCmdRaw: 0, thetaActual: 0, saturated: false,
   dragging: false,
   history: { t: [], x: [], theta: [] }, stepT0: 0,
@@ -397,7 +397,8 @@ el('speedSel').addEventListener('change', e => state.speed = +e.target.value);
 
 function resetSim() {
   state.x = 0.15;
-  state.v = 0; state.integralE = 0; state.prevE = state.xd - state.x; state.t = 0; state.stepT0 = 0;
+  state.v = 0; state.integralE = 0; state.t = 0; state.stepT0 = 0;
+  state.xdRamped = state.xd; state.thetaActual = 0;
   state.history = { t: [], x: [], theta: [] };
   updateCharts(true);
 }
@@ -405,24 +406,72 @@ function resetSim() {
 // ================= Physics =================
 let showForces = true;
 const dtFixed = 0.005;
+const xdRampTau = 0.5; // s — reference (setpoint) filtering time constant
+const maxXdRate = 0.5; // m/s — hard cap on the reference's own speed, regardless of jump size
+const thetaSlewRate = 3.0; // rad/s — max actuator speed (full +-theta_max sweep in ~0.23s)
 let accumulator = 0;
 let lastFrameTime = null;
 
 function physicsStep(dt) {
-  const e = state.xd - state.x;
-  const dedt = (e - state.prevE) / dt;
-  state.prevE = e;
+  // Feed the controller a ramped reference instead of the raw (possibly-just-
+  // jumped) target: with Kp ~ 8.67 and theta_max = 20 deg, the proportional
+  // term alone saturates for any tracked error beyond ~4 cm, so an instant
+  // step anywhere on the 1 m ramp would saturate immediately. Smoothing the
+  // reference the controller actually chases keeps that tracked error small
+  // while x_d (the displayed target/flag) still updates immediately.
+  //
+  // Plain exponential smoothing (delta proportional to remaining distance)
+  // actually moves FASTEST right after a big jump, since the gap is largest
+  // right then — the opposite of what we want. Capping the per-step delta to
+  // a fixed max speed turns that into a constant-rate ramp for big jumps
+  // (proportionally longer, but never faster than this), while leaving small
+  // corrections — which were never near the cap — behaving as before.
+  const rampAlpha = dt / (xdRampTau + dt);
+  const maxXdDelta = maxXdRate * dt;
+  const xdDelta = clamp((state.xd - state.xdRamped) * rampAlpha, -maxXdDelta, maxXdDelta);
+  state.xdRamped += xdDelta;
 
-  const integralCandidate = state.integralE + e*dt;
+  const e = state.xdRamped - state.x;
+  // Derivative on measurement, not on error: d(x_d - x)/dt would spike whenever
+  // x_d jumps (the setpoint has no "measured" rate), causing a huge derivative
+  // kick. -v is mathematically identical to d(e)/dt whenever x_d is constant,
+  // but stays finite the instant x_d changes.
+  const dedt = -state.v;
+
+  let integralCandidate = state.integralE + e*dt;
   const rawTheta = state.Kp*e + state.Ki*integralCandidate + state.Kd*dedt;
   const satTheta = clamp(rawTheta, -thetaMaxRad, thetaMaxRad);
-  const isSaturated = Math.abs(rawTheta) > thetaMaxRad;
+  const commandSaturated = Math.abs(rawTheta) > thetaMaxRad;
+  // Anti-windup (conditional integration): if this step's command is already
+  // saturated and still pushing further in that direction, don't let the
+  // integral term accumulate any more — otherwise it overshoots what's
+  // actually needed and causes extra overshoot/re-saturation once the ball
+  // catches up.
+  if (commandSaturated && Math.sign(rawTheta) === Math.sign(e)) {
+    integralCandidate = state.integralE;
+  }
   state.integralE = integralCandidate;
 
-  state.thetaCmdRaw = rawTheta; state.thetaActual = satTheta; state.saturated = isSaturated;
+  state.thetaCmdRaw = rawTheta;
+
+  // Actuator rate limit: even once commanded, a real servo can't snap
+  // instantly to the target angle. Ramping the *applied* angle toward
+  // satTheta (rather than assigning it directly) softens the acceleration
+  // spike that otherwise drives the initial overshoot on large setpoint
+  // changes, without changing the saturation limit or the PID gains.
+  const maxThetaDelta = thetaSlewRate * dt;
+  state.thetaActual = clamp(satTheta, state.thetaActual - maxThetaDelta, state.thetaActual + maxThetaDelta);
+
+  // The warning should track what's actually happening to the ball, not just
+  // the instantaneous unclamped command: keep it lit while either (a) the
+  // controller is currently asking for more angle than allowed, or (b) the
+  // applied angle is still pinned at the limit because the slew-rate limiter
+  // hasn't caught back down yet, even if the raw command has already eased.
+  const angleAtLimit = Math.abs(state.thetaActual) >= thetaMaxRad - 1e-6;
+  state.saturated = commandSaturated || angleAtLimit;
 
   const coeff = GEOM[state.geom];
-  const a = coeff * g * Math.sin(satTheta);
+  const a = coeff * g * Math.sin(state.thetaActual);
   state.v += a*dt;
   state.x = clamp(state.x + state.v*dt, 0, L);
   if (state.x === 0 || state.x === L) state.v *= -0.15;
