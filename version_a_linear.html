@@ -294,8 +294,8 @@ const state = {
   geom: 'solid',
   running: true, speed: 1,
   x: 0.15, v: 0, integralE: 0, t: 0,
-  xd: 0.5, xdRamped: 0.5,
-  thetaCmdRaw: 0, thetaCmd: 0, commandSaturated: false, thetaActual: 0, saturated: false,
+  xd: 0.5, xdRamped: 0.5, e: 0,
+  thetaCmdRaw: 0, thetaCmd: 0, commandSaturated: false, thetaActual: 0, saturated: false, angleAtLimit: false,
   dragging: false,
   history: { t: [], x: [], theta: [] }, stepT0: 0,
   lastDominant: { wn: 4, zeta: 0.7, p1: 8, unstable:false, roots: [] }
@@ -365,6 +365,7 @@ function setXd(v) {
   sliderXd.value = state.xd;
   el('readXd').textContent = fmt(state.xd) + ' m';
   state.stepT0 = state.t;
+  resetTraceBuffer(); // new setpoint = new response to trace, from either the slider or a flag drag
 }
 
 const tabPID = el('tabPID'), tabPole = el('tabPole'), panelPID = el('panelPID'), panelPole = el('panelPole');
@@ -384,6 +385,10 @@ document.querySelectorAll('.seg-btn').forEach(btn => {
     document.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     state.geom = btn.dataset.geom;
+    // Trace-only reset (chart/history behavior is untouched): the trace feeds
+    // measured metrics and golden traces, which need one plant for the whole
+    // response, unlike the chart which should keep showing mismatch transitions.
+    resetTraceBuffer();
   });
 });
 
@@ -404,6 +409,7 @@ function resetSim() {
   state.history = { t: [], x: [], theta: [] };
   pushHistorySample(); // seed an initial t=0 point so the chart isn't empty pre-first-tick
   syncChartsFromHistory();
+  resetTraceBuffer();
 }
 
 // ================= Physics =================
@@ -473,6 +479,7 @@ function updateController(dtCtrl) {
 
   state.thetaCmdRaw = rawTheta;
   state.commandSaturated = commandSaturated;
+  state.e = e; // stored (not just local) so the trace sampler can read it without duplicating this math
   return satTheta;
 }
 
@@ -494,6 +501,7 @@ function stepPlant(dtPlant, thetaCmd) {
   // applied angle is still pinned at the limit because the slew-rate limiter
   // hasn't caught back down yet, even if the raw command has already eased.
   const angleAtLimit = Math.abs(state.thetaActual) >= thetaMaxRad - 1e-6;
+  state.angleAtLimit = angleAtLimit; // stored for the trace sampler, mirrors commandSaturated
   state.saturated = state.commandSaturated || angleAtLimit;
 
   const coeff = GEOM[state.geom];
@@ -503,6 +511,106 @@ function stepPlant(dtPlant, thetaCmd) {
   if (state.x === 0 || state.x === L) state.v *= -0.15;
   state.t += dtPlant;
 }
+
+// ================= Trace buffer (console-only: export + regression testing) =================
+// Separate from state.history (which is chart-display-only: degrees, rolling
+// 12s window, plain arrays). This is a flat, full-precision, radians-native
+// recording of one response, sampled at the controller rate (200 Hz), meant
+// for window.dumpCSV() — no UI, no file I/O, nothing rendered.
+const APP_VERSION = 'vA-0.2.0'; // manually bumped; git describe is not reachable from a static browser file
+const TRACE_RATE_HZ = 1 / DT_CTRL; // 200 Hz — one sample per controller tick
+const TRACE_CAPACITY = TRACE_RATE_HZ * 60; // 12000 rows = 60s at 200Hz
+
+const trace = {
+  t: new Float64Array(TRACE_CAPACITY),
+  x: new Float64Array(TRACE_CAPACITY),
+  v: new Float64Array(TRACE_CAPACITY),
+  thetaCmd: new Float64Array(TRACE_CAPACITY),
+  thetaActual: new Float64Array(TRACE_CAPACITY),
+  e: new Float64Array(TRACE_CAPACITY),
+  xdRamped: new Float64Array(TRACE_CAPACITY),
+  integral: new Float64Array(TRACE_CAPACITY),
+  commandSaturated: new Uint8Array(TRACE_CAPACITY),
+  angleAtLimit: new Uint8Array(TRACE_CAPACITY)
+};
+let traceIndex = 0;
+let traceOverflowed = false;
+let traceOverflowWarned = false;
+let traceMarker = { simTime: 0, wallTimeMs: Date.now(), xd: state.xd, x: state.x };
+
+// Called on: resetSim, setXd (setpoint change — slider or flag drag), and the
+// geometry toggle. NOT called on gain changes (would drag-storm-reset while a
+// user is live-tuning) — see write-up. Geometry DOES reset: the trace feeds
+// measured metrics/golden traces, which need one plant for the whole response.
+function resetTraceBuffer() {
+  traceIndex = 0;
+  traceOverflowed = false;
+  traceOverflowWarned = false;
+  traceMarker = { simTime: state.t, wallTimeMs: Date.now(), xd: state.xd, x: state.x };
+}
+
+// Called once per controller tick, after that tick's stepPlant() has run (see
+// frame()) so every field — including x/v/thetaActual/t — reflects the same
+// simulated instant as thetaCmd, not one plant-tick (1ms) behind it.
+function recordTraceSample() {
+  if (traceOverflowed) return;
+  if (traceIndex >= TRACE_CAPACITY) {
+    traceOverflowed = true;
+    if (!traceOverflowWarned) {
+      console.warn(`[trace] buffer full at ${TRACE_CAPACITY} samples (${TRACE_CAPACITY/TRACE_RATE_HZ}s @ ${TRACE_RATE_HZ}Hz) — recording stopped, simulation continues normally. Call dumpCSV() to export the captured response start, or reset (Reset button / new setpoint / geometry change) to begin a new trace.`);
+      traceOverflowWarned = true;
+    }
+    return;
+  }
+  const i = traceIndex;
+  trace.t[i] = state.t;
+  trace.x[i] = state.x;
+  trace.v[i] = state.v;
+  trace.thetaCmd[i] = state.thetaCmd;
+  trace.thetaActual[i] = state.thetaActual;
+  // Recomputed here rather than read from state.e: state.e was set inside
+  // updateController() using x from BEFORE this tick's stepPlant() ran, so
+  // reading it here would be one plant-tick stale relative to the x sampled
+  // above (found via the e == xdRamped - x consistency check). Recomputing
+  // fresh guarantees this identity holds exactly, not just approximately.
+  trace.e[i] = state.xdRamped - state.x;
+  trace.xdRamped[i] = state.xdRamped;
+  trace.integral[i] = state.integralE;
+  trace.commandSaturated[i] = state.commandSaturated ? 1 : 0;
+  trace.angleAtLimit[i] = state.angleAtLimit ? 1 : 0;
+  traceIndex++;
+}
+
+window.dumpCSV = function() {
+  const n = traceIndex;
+  const geomCoeff = GEOM[state.geom];
+  const modelMismatch = Math.abs(geomCoeff * g - K) > 1e-9;
+  const lines = [];
+  lines.push(`# app_version=${APP_VERSION} generated_at=${new Date().toISOString()}`);
+  lines.push(`# git_describe=unavailable (static browser file, no build step / process access)`);
+  lines.push(`# DT_PLANT_s=${DT_PLANT} DT_CTRL_s=${DT_CTRL} trace_rate_hz=${TRACE_RATE_HZ}`);
+  lines.push(`# Kp=${state.Kp} Ki=${state.Ki} Kd=${state.Kd}`);
+  lines.push(`# zeta=${state.zeta} omega_n=${state.wn} p1=${state.p1}`);
+  lines.push(`# geometry=${state.geom} geometry_coeff=${geomCoeff} K_used_for_gain_formulas=${K}` +
+             ` model_mismatch=${modelMismatch}` +
+             (modelMismatch ? ' (K_for_gains always assumes solid-sphere coeff=5/7 — intentional, geometry selector demonstrates plant/gain mismatch)' : ' (geometry=solid matches the coefficient baked into K)'));
+  lines.push(`# theta_max_rad=${thetaMaxRad} thetaSlewRate_rad_s=${thetaSlewRate} maxXdRate_m_s=${maxXdRate} xdRampTau_s=${xdRampTau}`);
+  lines.push(`# refinements_active: derivative_on_measurement=true setpoint_ramp=true anti_windup=true actuator_slew_rate_limit=true`);
+  lines.push(`# marker_sim_time_s=${traceMarker.simTime} marker_wall_time=${new Date(traceMarker.wallTimeMs).toISOString()} xd_at_marker=${traceMarker.xd} x_at_marker=${traceMarker.x}`);
+  lines.push(`# sample_count=${n} trace_overflowed=${traceOverflowed}`);
+  if (traceOverflowed) lines.push('# WARNING: TRACE OVERFLOWED — recording stopped at capacity; data after this point was not captured.');
+  lines.push('t_s,x_m,v_mps,theta_cmd_rad,theta_actual_rad,e_m,xd_ramped_m,integral_m_s,command_saturated,angle_at_limit');
+  for (let i = 0; i < n; i++) {
+    lines.push([
+      trace.t[i], trace.x[i], trace.v[i], trace.thetaCmd[i], trace.thetaActual[i],
+      trace.e[i], trace.xdRamped[i], trace.integral[i], trace.commandSaturated[i], trace.angleAtLimit[i]
+    ].join(','));
+  }
+  const csv = lines.join('\n');
+  console.log(csv);
+  if (traceOverflowed) console.warn(`dumpCSV(): trace overflowed — export contains only the first ${n} samples (the response start, not the tail).`);
+  return csv;
+};
 
 // ================= Canvas rendering =================
 const canvas = el('sceneCanvas');
@@ -797,13 +905,18 @@ function frame(now) {
     acc += wall * state.speed;
     while (acc >= DT_PLANT) {
       ctrlAcc += DT_PLANT;
+      let controllerFiredThisTick = false;
       if (ctrlAcc >= DT_CTRL) {
         state.thetaCmd = updateController(DT_CTRL);
         ctrlAcc -= DT_CTRL;
         ctrlTickCounter++;
+        controllerFiredThisTick = true;
         if (ctrlTickCounter % HIST_EVERY_N_CTRL_TICKS === 0) pushHistorySample();
       }
       stepPlant(DT_PLANT, state.thetaCmd);
+      // Trace sample AFTER this tick's stepPlant, so x/v/thetaActual/t match
+      // the same instant as thetaCmd — not one plant-tick (1ms) behind it.
+      if (controllerFiredThisTick) recordTraceSample();
       acc -= DT_PLANT;
     }
   }
