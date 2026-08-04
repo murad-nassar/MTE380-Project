@@ -417,7 +417,9 @@ let showForces = true;
 const DT_PLANT = 0.001;  // s — plant integration step (1 ms)
 const DT_CTRL = 0.005;   // s — controller tick (5 ms = 200 Hz)
 const MAX_FRAME = 0.1;   // s — clamp on wall-clock delta per rendered frame
-const HIST_EVERY_N_CTRL_TICKS = 10; // sample state.history every 10th controller tick
+const HIST_EVERY_N_CTRL_TICKS = 4; // sample state.history every 4th controller tick (200Hz/4 = 50Hz):
+                                    // theta has features on the 100-200ms scale during a saturated
+                                    // transient, and 20Hz (every 10th tick) under-resolves them
 const xdRampTau = 0.5; // s — reference (setpoint) filtering time constant
 const maxXdRate = 0.5; // m/s — hard cap on the reference's own speed, regardless of jump size
 const thetaSlewRate = 3.0; // rad/s — max actuator speed (full +-theta_max sweep in ~0.23s)
