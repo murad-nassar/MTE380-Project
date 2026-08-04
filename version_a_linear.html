@@ -295,7 +295,7 @@ const state = {
   running: true, speed: 1,
   x: 0.15, v: 0, integralE: 0, t: 0,
   xd: 0.5, xdRamped: 0.5,
-  thetaCmdRaw: 0, thetaActual: 0, saturated: false,
+  thetaCmdRaw: 0, thetaCmd: 0, commandSaturated: false, thetaActual: 0, saturated: false,
   dragging: false,
   history: { t: [], x: [], theta: [] }, stepT0: 0,
   lastDominant: { wn: 4, zeta: 0.7, p1: 8, unstable:false, roots: [] }
@@ -399,20 +399,37 @@ function resetSim() {
   state.x = 0.15;
   state.v = 0; state.integralE = 0; state.t = 0; state.stepT0 = 0;
   state.xdRamped = state.xd; state.thetaActual = 0;
+  state.thetaCmd = 0; state.commandSaturated = false; state.saturated = false;
+  acc = 0; ctrlAcc = 0; ctrlTickCounter = 0;
   state.history = { t: [], x: [], theta: [] };
-  updateCharts(true);
+  pushHistorySample(); // seed an initial t=0 point so the chart isn't empty pre-first-tick
+  syncChartsFromHistory();
 }
 
 // ================= Physics =================
+// Deterministic fixed-timestep loop: plant integrates at DT_PLANT (1 kHz),
+// controller ticks at the slower DT_CTRL (200 Hz) with zero-order hold on the
+// commanded angle in between. Both are genuine fixed constants — never scaled
+// by the speed multiplier or the real frame rate — so a given amount of
+// simulated time always produces the exact same trajectory regardless of
+// display refresh rate, CPU load, or playback speed.
 let showForces = true;
-const dtFixed = 0.005;
+const DT_PLANT = 0.001;  // s — plant integration step (1 ms)
+const DT_CTRL = 0.005;   // s — controller tick (5 ms = 200 Hz)
+const MAX_FRAME = 0.1;   // s — clamp on wall-clock delta per rendered frame
+const HIST_EVERY_N_CTRL_TICKS = 10; // sample state.history every 10th controller tick
 const xdRampTau = 0.5; // s — reference (setpoint) filtering time constant
 const maxXdRate = 0.5; // m/s — hard cap on the reference's own speed, regardless of jump size
 const thetaSlewRate = 3.0; // rad/s — max actuator speed (full +-theta_max sweep in ~0.23s)
-let accumulator = 0;
+let acc = 0;            // plant-time accumulator (simulated seconds owed)
+let ctrlAcc = 0;         // controller-time accumulator, drained out of acc
+let ctrlTickCounter = 0; // counts controller ticks, for history sampling
 let lastFrameTime = null;
 
-function physicsStep(dt) {
+// Runs once per controller tick (DT_CTRL = 5 ms of simulated time). Owns the
+// setpoint ramp and all P/I/D state; returns the saturation-clamped command,
+// which the plant then holds (zero-order hold) until the next controller tick.
+function updateController(dtCtrl) {
   // Feed the controller a ramped reference instead of the raw (possibly-just-
   // jumped) target: with Kp ~ 8.67 and theta_max = 20 deg, the proportional
   // term alone saturates for any tracked error beyond ~4 cm, so an instant
@@ -426,8 +443,8 @@ function physicsStep(dt) {
   // a fixed max speed turns that into a constant-rate ramp for big jumps
   // (proportionally longer, but never faster than this), while leaving small
   // corrections — which were never near the cap — behaving as before.
-  const rampAlpha = dt / (xdRampTau + dt);
-  const maxXdDelta = maxXdRate * dt;
+  const rampAlpha = dtCtrl / (xdRampTau + dtCtrl);
+  const maxXdDelta = maxXdRate * dtCtrl;
   const xdDelta = clamp((state.xd - state.xdRamped) * rampAlpha, -maxXdDelta, maxXdDelta);
   state.xdRamped += xdDelta;
 
@@ -438,7 +455,7 @@ function physicsStep(dt) {
   // but stays finite the instant x_d changes.
   const dedt = -state.v;
 
-  let integralCandidate = state.integralE + e*dt;
+  let integralCandidate = state.integralE + e*dtCtrl;
   const rawTheta = state.Kp*e + state.Ki*integralCandidate + state.Kd*dedt;
   const satTheta = clamp(rawTheta, -thetaMaxRad, thetaMaxRad);
   const commandSaturated = Math.abs(rawTheta) > thetaMaxRad;
@@ -453,14 +470,21 @@ function physicsStep(dt) {
   state.integralE = integralCandidate;
 
   state.thetaCmdRaw = rawTheta;
+  state.commandSaturated = commandSaturated;
+  return satTheta;
+}
 
+// Runs once per plant tick (DT_PLANT = 1 ms of simulated time). thetaCmd is
+// whatever the controller last computed (held constant between controller
+// ticks) — the plant/actuator continuously chases it via the slew-rate limit.
+function stepPlant(dtPlant, thetaCmd) {
   // Actuator rate limit: even once commanded, a real servo can't snap
   // instantly to the target angle. Ramping the *applied* angle toward
-  // satTheta (rather than assigning it directly) softens the acceleration
+  // thetaCmd (rather than assigning it directly) softens the acceleration
   // spike that otherwise drives the initial overshoot on large setpoint
   // changes, without changing the saturation limit or the PID gains.
-  const maxThetaDelta = thetaSlewRate * dt;
-  state.thetaActual = clamp(satTheta, state.thetaActual - maxThetaDelta, state.thetaActual + maxThetaDelta);
+  const maxThetaDelta = thetaSlewRate * dtPlant;
+  state.thetaActual = clamp(thetaCmd, state.thetaActual - maxThetaDelta, state.thetaActual + maxThetaDelta);
 
   // The warning should track what's actually happening to the ball, not just
   // the instantaneous unclamped command: keep it lit while either (a) the
@@ -468,14 +492,14 @@ function physicsStep(dt) {
   // applied angle is still pinned at the limit because the slew-rate limiter
   // hasn't caught back down yet, even if the raw command has already eased.
   const angleAtLimit = Math.abs(state.thetaActual) >= thetaMaxRad - 1e-6;
-  state.saturated = commandSaturated || angleAtLimit;
+  state.saturated = state.commandSaturated || angleAtLimit;
 
   const coeff = GEOM[state.geom];
   const a = coeff * g * Math.sin(state.thetaActual);
-  state.v += a*dt;
-  state.x = clamp(state.x + state.v*dt, 0, L);
+  state.v += a*dtPlant;
+  state.x = clamp(state.x + state.v*dtPlant, 0, L);
   if (state.x === 0 || state.x === L) state.v *= -0.15;
-  state.t += dt;
+  state.t += dtPlant;
 }
 
 // ================= Canvas rendering =================
@@ -716,12 +740,23 @@ const angleChart = new Chart(el('angleChart'), {
 });
 
 const HISTORY_WINDOW = 12;
-function updateCharts() {
+
+// Physics-loop side: mutates state.history. Called from the ZOH accumulator
+// loop at a fixed simulated cadence (every HIST_EVERY_N_CTRL_TICKS controller
+// ticks), NOT from the render path — history density must not depend on the
+// display's frame rate.
+function pushHistorySample() {
   const h = state.history;
   h.t.push(state.t); h.x.push(state.x); h.theta.push(state.thetaActual*180/Math.PI);
   const tmin = state.t - HISTORY_WINDOW;
   while (h.t.length && h.t[0] < tmin) { h.t.shift(); h.x.shift(); h.theta.shift(); }
+}
 
+// Render-side: pure read of state.history into the Chart.js datasets. No
+// state mutation — safe to call once per rendered frame regardless of how
+// many physics/controller ticks happened this frame.
+function syncChartsFromHistory() {
+  const h = state.history;
   posChart.data.datasets[0].data = h.t.map((tt,i)=>({x:tt, y:h.x[i]}));
   angleChart.data.datasets[0].data = h.t.map((tt,i)=>({x:tt, y:h.theta[i]}));
 
@@ -746,20 +781,28 @@ function updateCharts() {
 }
 
 // ================= Main loop =================
+// Deterministic ZOH accumulator: plant advances in fixed DT_PLANT steps;
+// every DT_CTRL worth of those, the controller re-computes its (held) command
+// first. `wall` and `state.speed` only ever affect how many fixed steps are
+// owed this frame (`acc`) — never the size of a step itself.
 function frame(now) {
   requestAnimationFrame(frame);
   if (lastFrameTime === null) lastFrameTime = now;
-  let elapsed = (now - lastFrameTime) / 1000;
+  const wall = Math.min((now - lastFrameTime) / 1000, MAX_FRAME);
   lastFrameTime = now;
-  elapsed = Math.min(elapsed, 0.08) * state.speed;
 
   if (state.running) {
-    accumulator += elapsed;
-    let steps = 0;
-    while (accumulator >= dtFixed && steps < 40) {
-      physicsStep(dtFixed);
-      accumulator -= dtFixed;
-      steps++;
+    acc += wall * state.speed;
+    while (acc >= DT_PLANT) {
+      ctrlAcc += DT_PLANT;
+      if (ctrlAcc >= DT_CTRL) {
+        state.thetaCmd = updateController(DT_CTRL);
+        ctrlAcc -= DT_CTRL;
+        ctrlTickCounter++;
+        if (ctrlTickCounter % HIST_EVERY_N_CTRL_TICKS === 0) pushHistorySample();
+      }
+      stepPlant(DT_PLANT, state.thetaCmd);
+      acc -= DT_PLANT;
     }
   }
 
@@ -770,7 +813,7 @@ function frame(now) {
   el('satBanner').classList.toggle('hidden', !state.saturated);
 
   drawScene();
-  updateCharts();
+  syncChartsFromHistory();
 }
 
 // ---------- init ----------
@@ -780,6 +823,8 @@ pushGainsToSliders();
 refreshDerived();
 pushPoleToSliders();
 setXd(0.5);
+pushHistorySample(); // seed an initial t=0 chart point, matching prior behavior
+syncChartsFromHistory();
 requestAnimationFrame(frame);
 
 })();
