@@ -60,6 +60,9 @@
 <div id="unstableBanner" class="hidden max-w-[1500px] mx-auto mt-2 mx-4 px-4 py-2 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-sm font-medium">
   ⚠ Closed-loop pole with positive real part detected — this configuration is theoretically <b>unstable</b>.
 </div>
+<div id="bounceNote" class="hidden max-w-[1500px] mx-auto mt-2 mx-4 px-4 py-2 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 text-sm font-medium">
+  ⓘ Ball hit ramp end — nonlinearity not in the model.
+</div>
 
 <main class="max-w-[1500px] mx-auto p-4 grid grid-cols-1 xl:grid-cols-[1.1fr_1fr] gap-4">
 
@@ -89,6 +92,37 @@
           <span id="readXd" class="mono text-cyan-300">0.50 m</span>
         </label>
         <input id="sliderXd" type="range" min="0" max="1" step="0.01" value="0.5" class="w-full">
+      </div>
+    </section>
+
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-3">
+      <div class="flex gap-2 mb-3">
+        <button id="tabTextbook" class="tab-btn flex-1 py-1.5 rounded text-xs font-semibold bg-slate-800 text-slate-300">Textbook (eq. 17–18)</button>
+        <button id="tabPractical" class="tab-btn active flex-1 py-1.5 rounded text-xs font-semibold bg-slate-800 text-slate-300">Practical (default)</button>
+      </div>
+      <p id="textbookNote" class="text-[11px] text-slate-500 hidden">
+        Literal PID from the lecture notes: raw setpoint (no ramp), derivative on error (finite
+        difference, not on measurement), unbounded integral (no anti-windup), instant actuation
+        (no slew limit). Saturation (§6) still applies. Expect derivative kicks and windup on
+        setpoint steps — that's the point, not a bug.
+      </p>
+      <div id="refinementFlags" class="space-y-1.5">
+        <label class="flex items-center gap-1.5 text-xs text-slate-400">
+          <input type="checkbox" id="chkDerivMeas" checked class="accent-cyan-500">
+          Derivative on measurement (−K<sub>d</sub>·v, not K<sub>d</sub>·de/dt)
+        </label>
+        <label class="flex items-center gap-1.5 text-xs text-slate-400">
+          <input type="checkbox" id="chkSetpointRamp" checked class="accent-cyan-500">
+          Setpoint ramp (speed-capped x_d tracking)
+        </label>
+        <label class="flex items-center gap-1.5 text-xs text-slate-400">
+          <input type="checkbox" id="chkAntiWindup" checked class="accent-cyan-500">
+          Anti-windup (conditional integration)
+        </label>
+        <label class="flex items-center gap-1.5 text-xs text-slate-400">
+          <input type="checkbox" id="chkActuatorSlew" checked class="accent-cyan-500">
+          Actuator slew limit (θ tracks command gradually)
+        </label>
       </div>
     </section>
 
@@ -294,8 +328,11 @@ const state = {
   geom: 'solid',
   running: true, speed: 1,
   x: 0.15, v: 0, integralE: 0, t: 0,
-  xd: 0.5, xdRamped: 0.5, e: 0,
+  xd: 0.5, xdRamped: 0.5, ePrev: 0,
   thetaCmdRaw: 0, thetaCmd: 0, commandSaturated: false, thetaActual: 0, saturated: false, angleAtLimit: false,
+  controlMode: 'practical', // 'practical' | 'textbook' -- distinct from state.mode ('pid'/'pole' tuning tab)
+  refineCfg: { derivOnMeasurement: true, setpointRamp: true, antiWindup: true, actuatorSlew: true },
+  bounceNoteUntilT: -1,
   dragging: false,
   history: { t: [], x: [], theta: [] }, stepT0: 0,
   lastDominant: { wn: 4, zeta: 0.7, p1: 8, unstable:false, roots: [] }
@@ -366,6 +403,7 @@ function setXd(v) {
   el('readXd').textContent = fmt(state.xd) + ' m';
   state.stepT0 = state.t;
   resetTraceBuffer(); // new setpoint = new response to trace, from either the slider or a flag drag
+  resetEPrev();
 }
 
 const tabPID = el('tabPID'), tabPole = el('tabPole'), panelPID = el('panelPID'), panelPole = el('panelPole');
@@ -389,7 +427,57 @@ document.querySelectorAll('.seg-btn').forEach(btn => {
     // measured metrics and golden traces, which need one plant for the whole
     // response, unlike the chart which should keep showing mismatch transitions.
     resetTraceBuffer();
+    resetEPrev();
   });
+});
+
+// ---- Textbook / Practical mode ----
+const tabTextbook = el('tabTextbook'), tabPractical = el('tabPractical');
+const refinementFlags = el('refinementFlags'), textbookNote = el('textbookNote');
+const chkDerivMeas = el('chkDerivMeas'), chkSetpointRamp = el('chkSetpointRamp'),
+      chkAntiWindup = el('chkAntiWindup'), chkActuatorSlew = el('chkActuatorSlew');
+
+// Applies a full new refinement config in one place, so every entry point
+// (mode toggle, individual checkboxes) goes through the same "clean toggle"
+// logic instead of duplicating it.
+function applyRefineCfg(newCfg) {
+  const old = state.refineCfg;
+  if (newCfg.actuatorSlew && !old.actuatorSlew) {
+    state.thetaActual = state.thetaCmd; // slew off->on: no jump (spec'd explicitly;
+  }                                     // in practice thetaActual already equals thetaCmd while off)
+  // ramp off->on needs no equivalent snap here: xdRamped is pass-through-
+  // assigned every tick while the ramp is off, so it already equals x_d by
+  // the time this fires — "no jump" falls out of the design, not a special case.
+  // anti-windup: "leave integral as-is" -> no action.
+  state.refineCfg = newCfg;
+  resetEPrev(); // covers "derivOnMeasurement flag flip (either direction)"
+}
+
+function readCheckboxCfg() {
+  return {
+    derivOnMeasurement: chkDerivMeas.checked,
+    setpointRamp: chkSetpointRamp.checked,
+    antiWindup: chkAntiWindup.checked,
+    actuatorSlew: chkActuatorSlew.checked
+  };
+}
+
+function setControlMode(mode) {
+  state.controlMode = mode;
+  tabTextbook.classList.toggle('active', mode === 'textbook');
+  tabPractical.classList.toggle('active', mode === 'practical');
+  refinementFlags.classList.toggle('hidden', mode === 'textbook');
+  textbookNote.classList.toggle('hidden', mode !== 'textbook');
+  applyRefineCfg(mode === 'textbook'
+    ? { derivOnMeasurement: false, setpointRamp: false, antiWindup: false, actuatorSlew: false }
+    : readCheckboxCfg());
+  resetTraceBuffer(); // a mode change is a response start, same as setXd
+}
+tabTextbook.addEventListener('click', () => setControlMode('textbook'));
+tabPractical.addEventListener('click', () => setControlMode('practical'));
+
+[chkDerivMeas, chkSetpointRamp, chkAntiWindup, chkActuatorSlew].forEach(c => {
+  c.addEventListener('change', () => applyRefineCfg(readCheckboxCfg()));
 });
 
 el('chkForces').addEventListener('change', () => { showForces = el('chkForces').checked; });
@@ -405,11 +493,13 @@ function resetSim() {
   state.v = 0; state.integralE = 0; state.t = 0; state.stepT0 = 0;
   state.xdRamped = state.xd; state.thetaActual = 0;
   state.thetaCmd = 0; state.commandSaturated = false; state.saturated = false;
+  state.bounceNoteUntilT = -1;
   acc = 0; ctrlAcc = 0; ctrlTickCounter = 0;
   state.history = { t: [], x: [], theta: [] };
   pushHistorySample(); // seed an initial t=0 point so the chart isn't empty pre-first-tick
   syncChartsFromHistory();
   resetTraceBuffer();
+  resetEPrev();
 }
 
 // ================= Physics =================
@@ -434,66 +524,102 @@ let ctrlAcc = 0;         // controller-time accumulator, drained out of acc
 let ctrlTickCounter = 0; // counts controller ticks, for history sampling
 let lastFrameTime = null;
 
+// Reset the derivative-on-error history to the CURRENT tracking error (never
+// 0) — otherwise the next tick's (e - ePrev)/dt computes a spurious spike from
+// whatever ePrev was last left at, unrelated to any real setpoint change.
+// Uses xdRamped (not xd) so it's consistent with exactly what line ~467 reads.
+function resetEPrev() {
+  state.ePrev = state.xdRamped - state.x;
+}
+
 // Runs once per controller tick (DT_CTRL = 5 ms of simulated time). Owns the
 // setpoint ramp and all P/I/D state; returns the saturation-clamped command,
 // which the plant then holds (zero-order hold) until the next controller tick.
+// Reads state.refineCfg for all four toggles — one code path for both
+// Textbook and Practical, never a branch on a mode string.
 function updateController(dtCtrl) {
-  // Feed the controller a ramped reference instead of the raw (possibly-just-
-  // jumped) target: with Kp ~ 8.67 and theta_max = 20 deg, the proportional
-  // term alone saturates for any tracked error beyond ~4 cm, so an instant
-  // step anywhere on the 1 m ramp would saturate immediately. Smoothing the
-  // reference the controller actually chases keeps that tracked error small
-  // while x_d (the displayed target/flag) still updates immediately.
-  //
-  // Plain exponential smoothing (delta proportional to remaining distance)
-  // actually moves FASTEST right after a big jump, since the gap is largest
-  // right then — the opposite of what we want. Capping the per-step delta to
-  // a fixed max speed turns that into a constant-rate ramp for big jumps
-  // (proportionally longer, but never faster than this), while leaving small
-  // corrections — which were never near the cap — behaving as before.
-  const rampAlpha = dtCtrl / (xdRampTau + dtCtrl);
-  const maxXdDelta = maxXdRate * dtCtrl;
-  const xdDelta = clamp((state.xd - state.xdRamped) * rampAlpha, -maxXdDelta, maxXdDelta);
-  state.xdRamped += xdDelta;
+  const cfg = state.refineCfg;
+
+  // xdRamped ALWAYS exists and is unconditionally what the `e` line below
+  // reads — that line itself never changes. With the ramp ON it's smoothed
+  // toward x_d (speed-capped, see below); with it OFF it's a direct
+  // pass-through, reassigned every tick. This is what makes "all four flags
+  // off" structurally identical to Textbook, not just behaviorally similar.
+  if (cfg.setpointRamp) {
+    // Feed the controller a ramped reference instead of the raw (possibly-
+    // just-jumped) target: with Kp ~ 8.67 and theta_max = 20 deg, the
+    // proportional term alone saturates for any tracked error beyond ~4 cm,
+    // so an instant step anywhere on the 1 m ramp would saturate immediately.
+    //
+    // Plain exponential smoothing (delta proportional to remaining distance)
+    // actually moves FASTEST right after a big jump, since the gap is largest
+    // right then — the opposite of what we want. Capping the per-step delta
+    // to a fixed max speed turns that into a constant-rate ramp for big jumps
+    // (proportionally longer, but never faster than this), while leaving
+    // small corrections — which were never near the cap — behaving as before.
+    const rampAlpha = dtCtrl / (xdRampTau + dtCtrl);
+    const maxXdDelta = maxXdRate * dtCtrl;
+    const xdDelta = clamp((state.xd - state.xdRamped) * rampAlpha, -maxXdDelta, maxXdDelta);
+    state.xdRamped += xdDelta;
+  } else {
+    state.xdRamped = state.xd; // pass-through: textbook eq. (17), raw setpoint
+  }
 
   const e = state.xdRamped - state.x;
-  // Derivative on measurement, not on error: d(x_d - x)/dt would spike whenever
-  // x_d jumps (the setpoint has no "measured" rate), causing a huge derivative
-  // kick. -v is mathematically identical to d(e)/dt whenever x_d is constant,
-  // but stays finite the instant x_d changes.
-  const dedt = -state.v;
+
+  let dedt;
+  if (cfg.derivOnMeasurement) {
+    // Derivative on measurement, not on error: d(x_d - x)/dt would spike
+    // whenever x_d jumps (the setpoint has no "measured" rate), causing a
+    // huge derivative kick. -v is mathematically identical to d(e)/dt
+    // whenever x_d is constant, but stays finite the instant x_d changes.
+    dedt = -state.v;
+  } else {
+    // Textbook eq. (18): derivative ON ERROR, a finite difference against
+    // the previous CONTROLLER TICK's error (not the previous plant tick or
+    // frame) — this is exactly the derivative-kick-prone form the notes use.
+    dedt = (e - state.ePrev) / dtCtrl;
+  }
+  state.ePrev = e; // kept fresh every tick regardless of which form is active,
+                    // so switching modes mid-run never reads a stale value
 
   let integralCandidate = state.integralE + e*dtCtrl;
   const rawTheta = state.Kp*e + state.Ki*integralCandidate + state.Kd*dedt;
   const satTheta = clamp(rawTheta, -thetaMaxRad, thetaMaxRad);
   const commandSaturated = Math.abs(rawTheta) > thetaMaxRad;
-  // Anti-windup (conditional integration): if this step's command is already
-  // saturated and still pushing further in that direction, don't let the
-  // integral term accumulate any more — otherwise it overshoots what's
-  // actually needed and causes extra overshoot/re-saturation once the ball
-  // catches up.
-  if (commandSaturated && Math.sign(rawTheta) === Math.sign(e)) {
-    integralCandidate = state.integralE;
+  if (cfg.antiWindup) {
+    // Conditional integration: if this step's command is already saturated
+    // and still pushing further in that direction, don't let the integral
+    // term accumulate any more — otherwise it overshoots what's actually
+    // needed and causes extra overshoot/re-saturation once the ball catches
+    // up. Textbook mode skips this (eq. 17-18 integral is unbounded).
+    if (commandSaturated && Math.sign(rawTheta) === Math.sign(e)) {
+      integralCandidate = state.integralE;
+    }
   }
   state.integralE = integralCandidate;
 
   state.thetaCmdRaw = rawTheta;
   state.commandSaturated = commandSaturated;
-  state.e = e; // stored (not just local) so the trace sampler can read it without duplicating this math
   return satTheta;
 }
 
 // Runs once per plant tick (DT_PLANT = 1 ms of simulated time). thetaCmd is
 // whatever the controller last computed (held constant between controller
-// ticks) — the plant/actuator continuously chases it via the slew-rate limit.
+// ticks). Reads state.refineCfg.actuatorSlew — one code path.
 function stepPlant(dtPlant, thetaCmd) {
-  // Actuator rate limit: even once commanded, a real servo can't snap
-  // instantly to the target angle. Ramping the *applied* angle toward
-  // thetaCmd (rather than assigning it directly) softens the acceleration
-  // spike that otherwise drives the initial overshoot on large setpoint
-  // changes, without changing the saturation limit or the PID gains.
-  const maxThetaDelta = thetaSlewRate * dtPlant;
-  state.thetaActual = clamp(thetaCmd, state.thetaActual - maxThetaDelta, state.thetaActual + maxThetaDelta);
+  if (state.refineCfg.actuatorSlew) {
+    // Actuator rate limit: even once commanded, a real servo can't snap
+    // instantly to the target angle. Ramping the *applied* angle toward
+    // thetaCmd (rather than assigning it directly) softens the acceleration
+    // spike that otherwise drives the initial overshoot on large setpoint
+    // changes, without changing the saturation limit or the PID gains.
+    const maxThetaDelta = thetaSlewRate * dtPlant;
+    state.thetaActual = clamp(thetaCmd, state.thetaActual - maxThetaDelta, state.thetaActual + maxThetaDelta);
+  } else {
+    // Textbook eq. (18): instant actuation, no actuator dynamics.
+    state.thetaActual = thetaCmd;
+  }
 
   // The warning should track what's actually happening to the ball, not just
   // the instantaneous unclamped command: keep it lit while either (a) the
@@ -508,7 +634,14 @@ function stepPlant(dtPlant, thetaCmd) {
   const a = coeff * g * Math.sin(state.thetaActual);
   state.v += a*dtPlant;
   state.x = clamp(state.x + state.v*dtPlant, 0, L);
-  if (state.x === 0 || state.x === L) state.v *= -0.15;
+  // Wall bounce stays active in BOTH modes (removing it would let a
+  // derivative kick fling the ball off the ramp, reading as a crash rather
+  // than a lesson) — coefficient unchanged. The transient UI note uses
+  // simulated time (state.t), not a frame count, so it's speed-independent.
+  if (state.x === 0 || state.x === L) {
+    state.v *= -0.15;
+    state.bounceNoteUntilT = state.t + 2.0;
+  }
   state.t += dtPlant;
 }
 
@@ -595,7 +728,8 @@ window.dumpCSV = function() {
              ` model_mismatch=${modelMismatch}` +
              (modelMismatch ? ' (K_for_gains always assumes solid-sphere coeff=5/7 — intentional, geometry selector demonstrates plant/gain mismatch)' : ' (geometry=solid matches the coefficient baked into K)'));
   lines.push(`# theta_max_rad=${thetaMaxRad} thetaSlewRate_rad_s=${thetaSlewRate} maxXdRate_m_s=${maxXdRate} xdRampTau_s=${xdRampTau}`);
-  lines.push(`# refinements_active: derivative_on_measurement=true setpoint_ramp=true anti_windup=true actuator_slew_rate_limit=true`);
+  lines.push(`# control_mode=${state.controlMode} deriv_on_measurement=${state.refineCfg.derivOnMeasurement}` +
+             ` setpoint_ramp=${state.refineCfg.setpointRamp} anti_windup=${state.refineCfg.antiWindup} actuator_slew_limit=${state.refineCfg.actuatorSlew}`);
   lines.push(`# marker_sim_time_s=${traceMarker.simTime} marker_wall_time=${new Date(traceMarker.wallTimeMs).toISOString()} xd_at_marker=${traceMarker.xd} x_at_marker=${traceMarker.x}`);
   lines.push(`# sample_count=${n} trace_overflowed=${traceOverflowed}`);
   if (traceOverflowed) lines.push('# WARNING: TRACE OVERFLOWED — recording stopped at capacity; data after this point was not captured.');
@@ -926,6 +1060,7 @@ function frame(now) {
   el('readTheta').textContent = fmt(state.thetaActual*180/Math.PI);
   el('readT').textContent = fmt(state.t,1);
   el('satBanner').classList.toggle('hidden', !state.saturated);
+  el('bounceNote').classList.toggle('hidden', state.t >= state.bounceNoteUntilT);
 
   drawScene();
   syncChartsFromHistory();
@@ -934,6 +1069,7 @@ function frame(now) {
 // ---------- init ----------
 resizeCanvas();
 setMode('pid');
+setControlMode('practical');
 pushGainsToSliders();
 refreshDerived();
 pushPoleToSliders();
