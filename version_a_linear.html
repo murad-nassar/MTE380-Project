@@ -403,7 +403,10 @@ function setXd(v) {
   el('readXd').textContent = fmt(state.xd) + ' m';
   state.stepT0 = state.t;
   resetTraceBuffer(); // new setpoint = new response to trace, from either the slider or a flag drag
-  resetEPrev();
+  // Deliberately NOT resetting e_prev here: in Textbook mode, a setpoint step
+  // driving a derivative kick is eq. (18) working correctly, not a spurious
+  // spike -- it's the phenomenon this mode exists to demonstrate. Resetting
+  // e_prev on every setpoint change would silently suppress it.
 }
 
 const tabPID = el('tabPID'), tabPole = el('tabPole'), panelPID = el('panelPID'), panelPole = el('panelPole');
