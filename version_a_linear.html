@@ -25,6 +25,11 @@
   }
   .tab-btn.active { background:#0891b2; color:white; }
   .seg-btn.active { background:#0891b2; color:white; }
+  /* Divergence highlight reuses the same amber warning styling as satBanner/unstableBanner.
+     Base tile gets a transparent border so the highlight doesn't shift layout by 2px. */
+  .metTile { border:1px solid transparent; }
+  .metTile.divergent { background:rgba(245,158,11,0.15); border-color:rgba(245,158,11,0.4); }
+  #metTsMeas.lower-bound { font-style:italic; color:#7dd3fc; }
   .mono { font-variant-numeric: tabular-nums; }
   ::-webkit-scrollbar { width:8px; height:8px; }
   ::-webkit-scrollbar-thumb { background:#334155; border-radius:4px; }
@@ -211,15 +216,34 @@
     </section>
 
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-3">
-      <h2 class="font-semibold text-slate-100 text-sm mb-3">Analytics</h2>
+      <h2 class="font-semibold text-slate-100 text-sm mb-3">Analytics — Predicted vs. Measured</h2>
       <div class="grid grid-cols-3 gap-2 text-center text-xs">
-        <div class="bg-slate-800/60 rounded p-2"><div class="text-slate-400">%Overshoot</div><div id="metOS" class="mono text-lg text-cyan-300 font-semibold">—</div></div>
-        <div class="bg-slate-800/60 rounded p-2"><div class="text-slate-400">Rise time t<sub>r</sub></div><div id="metTr" class="mono text-lg text-cyan-300 font-semibold">—</div></div>
-        <div class="bg-slate-800/60 rounded p-2"><div class="text-slate-400">Settling time t<sub>s</sub></div><div id="metTs" class="mono text-lg text-cyan-300 font-semibold">—</div></div>
+        <div class="metTile bg-slate-800/60 rounded p-2">
+          <div class="text-slate-400 mb-1">%Overshoot</div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Pred</span><span id="metOS" class="mono text-sm text-cyan-300 font-semibold">—</span></div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Meas</span><span id="metOSMeas" class="mono text-sm text-amber-300 font-semibold">—</span></div>
+        </div>
+        <div class="metTile bg-slate-800/60 rounded p-2">
+          <div class="text-slate-400 mb-1">Rise time t<sub>r</sub></div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Pred</span><span id="metTr" class="mono text-sm text-cyan-300 font-semibold">—</span></div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Meas</span><span id="metTrMeas" class="mono text-sm text-amber-300 font-semibold">—</span></div>
+        </div>
+        <div class="metTile bg-slate-800/60 rounded p-2">
+          <div class="text-slate-400 mb-1">Settling time t<sub>s</sub></div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Pred</span><span id="metTs" class="mono text-sm text-cyan-300 font-semibold">—</span></div>
+          <div class="flex items-baseline justify-between"><span class="text-[10px] text-slate-500">Meas</span><span id="metTsMeas" class="mono text-sm text-amber-300 font-semibold">—</span></div>
+        </div>
       </div>
+      <p id="truncatedNote" class="hidden text-[11px] text-amber-400 mt-2">
+        * Measured values are truncated — the trace buffer overflowed (60s @ 200Hz) before this response finished.
+      </p>
       <p class="text-[11px] text-slate-500 leading-relaxed mt-2">
-        Estimates use the dominant complex pole pair (ζ, ω<sub>n</sub>). If all three closed-loop poles are real
-        (heavily overdamped), %OS reads 0.
+        Predicted values come from the dominant complex pole pair (ζ, ω<sub>n</sub>) and ignore the closed-loop
+        zeros the PID controller introduces, at the roots of K<sub>d</sub>s²+K<sub>p</sub>s+K<sub>i</sub>. At the
+        default gains those zeros are slower than the dominant poles, which inflates real overshoot well above the
+        second-order estimate — measured runs around 31% against a 4.6% prediction, even with no saturation and no
+        nonlinearity. Measured values are highlighted when they differ from the prediction by more than 20%.
+        If all three closed-loop poles are real (heavily overdamped), predicted %OS reads 0.
       </p>
     </section>
   </div>
@@ -363,6 +387,10 @@ function refreshDerived() {
   el('metOS').textContent = isFinite(os) ? fmt(os,1)+'%' : '—';
   el('metTr').textContent = isFinite(tr) ? fmt(tr,2)+' s' : '—';
   el('metTs').textContent = isFinite(ts) ? fmt(ts,2)+' s' : '—';
+  // Cached (unformatted) so the measured-metrics renderer can compare against
+  // them for divergence highlighting without re-parsing DOM text.
+  lastPredicted = { os, tr, ts };
+  renderMeasuredMetrics(); // predicted just moved; re-check divergence against it immediately
 
   updatePoleChart(res.roots);
 }
@@ -683,6 +711,11 @@ function resetTraceBuffer() {
   traceOverflowed = false;
   traceOverflowWarned = false;
   traceMarker = { simTime: state.t, wallTimeMs: Date.now(), xd: state.xd, x: state.x };
+  // Clear immediately (don't wait up to 100ms for the next throttled scan) so
+  // the panel shows "--" right away rather than the PREVIOUS response's
+  // numbers lingering after a new one has already started.
+  lastMeasured = { status: 'insufficient', n: 0, truncated: false };
+  renderMeasuredMetrics();
 }
 
 // Called once per controller tick, after that tick's stepPlant() has run (see
@@ -715,6 +748,112 @@ function recordTraceSample() {
   trace.commandSaturated[i] = state.commandSaturated ? 1 : 0;
   trace.angleAtLimit[i] = state.angleAtLimit ? 1 : 0;
   traceIndex++;
+}
+
+// ================= Measured analytics (Task 4) =================
+// Scans the trace buffer since the last marker to produce %OS/tr/ts measured
+// from the actual simulated response, alongside the pole-based predictions
+// refreshDerived() already computes. Deliberately a separate computation path
+// from refreshDerived(): predicted values are event-driven (gain/mode
+// changes), measured values are a periodic full-buffer scan, and conflating
+// the two triggers would either under- or over-compute one of them.
+const MIN_SAMPLES_FOR_METRICS = 20;
+let lastPredicted = { os: 0, tr: Infinity, ts: Infinity }; // populated by refreshDerived()
+let lastMeasured = { status: 'insufficient', n: 0, truncated: false };
+let lastMetricsUpdate = -Infinity;
+
+function computeMeasuredMetrics() {
+  const n = traceIndex;
+  const truncated = traceOverflowed;
+  if (n < MIN_SAMPLES_FOR_METRICS) return { status: 'insufficient', n, truncated };
+
+  const x0 = traceMarker.x, xf = traceMarker.xd;
+  const delta = xf - x0;
+  if (Math.abs(delta) < 1e-6) return { status: 'zero-delta', n, truncated };
+
+  const sign = delta > 0 ? 1 : -1;
+  const absDelta = Math.abs(delta);
+
+  // %Overshoot: peak signed progress beyond the target, in absolute distance.
+  let peak = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const signedProgress = (trace.x[i] - x0) * sign;
+    if (signedProgress > peak) peak = signedProgress;
+  }
+  const os = Math.max(0, (peak - absDelta) / absDelta * 100);
+
+  // Rise time: first crossing of 10%, then first crossing of 90% (not last).
+  let t10 = null, t90 = null;
+  for (let i = 0; i < n; i++) {
+    const frac = (trace.x[i] - x0) * sign / absDelta;
+    if (t10 === null && frac >= 0.10) t10 = trace.t[i];
+    if (t10 !== null && frac >= 0.90) { t90 = trace.t[i]; break; }
+  }
+  const tr = (t10 !== null && t90 !== null) ? (t90 - t10) : null;
+
+  // Settling time: last instant |x-xf| was still outside the 2% band. If the
+  // trace ends while still outside, we don't know when (or if) it truly
+  // settles -- report a lower bound (whole trace duration so far) instead of
+  // asserting a settled value we don't actually have.
+  const band = 0.02 * absDelta;
+  let lastExitT = null;
+  for (let i = 0; i < n; i++) {
+    if (Math.abs(trace.x[i] - xf) > band) lastExitT = trace.t[i];
+  }
+  const traceDuration = trace.t[n-1] - traceMarker.simTime;
+  let ts, tsIsLowerBound;
+  if (lastExitT === null) {
+    ts = 0; tsIsLowerBound = false; // never left the band -- settled immediately
+  } else if (Math.abs(trace.x[n-1] - xf) > band) {
+    ts = traceDuration; tsIsLowerBound = true; // still outside at the end of the trace
+  } else {
+    ts = lastExitT - traceMarker.simTime; tsIsLowerBound = false;
+  }
+
+  return { status: 'ok', n, truncated, os, tr, ts, tsIsLowerBound };
+}
+
+function fmtMeasured(id, text, divergent) {
+  const elm = el(id);
+  elm.textContent = text;
+  elm.closest('.metTile').classList.toggle('divergent', !!divergent);
+}
+// >20% of the predicted value counts as divergent; predictions that are 0,
+// non-finite, or otherwise unusable can't support a meaningful percentage
+// comparison, so they're never flagged.
+function isDivergent(predicted, measured) {
+  if (!isFinite(predicted) || Math.abs(predicted) < 1e-9 || !isFinite(measured)) return false;
+  return Math.abs(measured - predicted) > 0.2 * Math.abs(predicted);
+}
+
+function renderMeasuredMetrics() {
+  const m = lastMeasured;
+  const suffix = m.truncated ? ' *' : '';
+  if (m.status === 'insufficient' || m.status === 'zero-delta') {
+    fmtMeasured('metOSMeas', '—', false);
+    fmtMeasured('metTrMeas', '—', false);
+    fmtMeasured('metTsMeas', '—', false);
+    el('metTsMeas').classList.remove('lower-bound');
+  } else {
+    fmtMeasured('metOSMeas', fmt(m.os,1) + '%' + suffix, isDivergent(lastPredicted.os, m.os));
+    fmtMeasured('metTrMeas', (m.tr === null ? '—' : fmt(m.tr,2)+' s') + suffix, m.tr !== null && isDivergent(lastPredicted.tr, m.tr));
+    const tsText = m.tsIsLowerBound ? ('> ' + fmt(m.ts,2) + ' s') : (fmt(m.ts,2) + ' s');
+    fmtMeasured('metTsMeas', tsText + suffix, isDivergent(lastPredicted.ts, m.ts));
+    el('metTsMeas').classList.toggle('lower-bound', !!m.tsIsLowerBound);
+  }
+  el('truncatedNote').classList.toggle('hidden', !m.truncated);
+}
+
+// Throttled to 10Hz and driven by frame()'s own timing (one timing authority,
+// not a second setInterval clock that can drift or get throttled in a
+// backgrounded tab). Scanning only happens while running; rendering always
+// happens from the cached result, so pausing freezes a known-good computed
+// value rather than whatever the interval happened to catch mid-update.
+function updateMeasuredMetricsIfDue(now) {
+  if (now - lastMetricsUpdate < 100) return;
+  lastMetricsUpdate = now;
+  if (state.running) lastMeasured = computeMeasuredMetrics();
+  renderMeasuredMetrics();
 }
 
 window.dumpCSV = function() {
@@ -1064,6 +1203,7 @@ function frame(now) {
   el('readT').textContent = fmt(state.t,1);
   el('satBanner').classList.toggle('hidden', !state.saturated);
   el('bounceNote').classList.toggle('hidden', state.t >= state.bounceNoteUntilT);
+  updateMeasuredMetricsIfDue(now);
 
   drawScene();
   syncChartsFromHistory();
